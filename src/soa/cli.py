@@ -59,9 +59,31 @@ def build_parser() -> argparse.ArgumentParser:
     connectors_sub = connectors_cmd.add_subparsers(dest="connectors_command", required=True)
     connectors_sub.add_parser("list", help="List registered connectors.")
 
-    sub.add_parser(
+    mcp_cmd = sub.add_parser(
         "mcp",
         help="Serve the system as a Model Context Protocol (MCP) server over stdio.",
+    )
+    mcp_cmd.add_argument(
+        "--carried-state",
+        action="store_true",
+        help=(
+            "Stateless mode: keep nothing between calls; each tool call carries the "
+            "memory/skills state in and gets next_state back, and records a call graph."
+        ),
+    )
+
+    graph_cmd = sub.add_parser(
+        "call-graph",
+        help="Print the who-called-whom call graph stored in a carried state (JSON file or '-').",
+    )
+    graph_cmd.add_argument(
+        "state", help="Carried state JSON file, a tool result with next_state, or '-'."
+    )
+    graph_cmd.add_argument(
+        "--format",
+        choices=("both", "table", "mermaid", "json"),
+        default="both",
+        help="Output format (default: table plus Mermaid).",
     )
 
     return parser
@@ -113,7 +135,23 @@ def main(argv: Sequence[str] | None = None, out=None, err=None) -> int:
     if args.command == "mcp":
         from soa.mcp_server import serve
 
-        return serve(system)
+        return serve(system, carried_state=args.carried_state)
+    if args.command == "call-graph":
+        from soa.carried import CarriedError, graph_rows, render_graph, verify_state
+
+        try:
+            raw = sys.stdin.read() if args.state == "-" else Path(args.state).read_text("utf-8")
+            body = verify_state(json.loads(raw))
+        except (OSError, json.JSONDecodeError, CarriedError) as exc:
+            msg = exc.message if isinstance(exc, CarriedError) else str(exc)
+            err.write(f"soa: {msg}\n")
+            return 1
+        if args.format == "json":
+            json.dump({"edges": graph_rows(body), "calls": body["graph"]["calls"]}, out, indent=2)
+            out.write("\n")
+        else:
+            out.write(render_graph(body, args.format) + "\n")
+        return 0
     if args.command == "run":
         report = system.run(args.goal)
         return _print_run(report, as_json=args.json, out=out)

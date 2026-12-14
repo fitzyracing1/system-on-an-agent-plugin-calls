@@ -13,16 +13,24 @@ Tools exposed (all backed by the real planner, memory, skills, and bus):
 - ``list_skills``      list the skill library
 - ``run_skill``        run one named skill through the bus
 - ``list_connectors``  list the registered connectors
+
+Carried-state mode (opt-in, ``MCPServer(system, carried_state=True)`` or
+``soa mcp --carried-state``) keeps no state between calls: every tool also
+accepts ``state``, ``caller``, ``callee``, ``call_id`` and ``parent_call_id``,
+and returns ``next_state``. It adds ``define_skill`` and ``call_graph``.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import sys
 from collections.abc import Callable
 from typing import IO, Any
 
 from soa import __version__
+from soa.memory import Memory
+from soa.skills import SkillLibrary, builtin_skills
 from soa.system import System, _jsonable
 from soa.types import Message
 
@@ -172,11 +180,82 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+CARRY_PROPERTIES: dict[str, Any] = {
+    "state": {
+        "type": ["object", "null"],
+        "description": "The state returned as next_state by the previous call. "
+        "Omit or null to boot an empty system.",
+    },
+    "caller": {"type": "string", "description": "Who is making this call (agent name/id)."},
+    "callee": {
+        "type": "string",
+        "description": "Who the call is aimed at. "
+        "Default: tool:<name>, or skill:<name> for run_skill.",
+    },
+    "call_id": {
+        "type": "string",
+        "description": "Unique id for this call (retries with the same id are replayed). "
+        "Default: the JSON-RPC request id.",
+    },
+    "parent_call_id": {
+        "type": "string",
+        "description": "call_id of the call that led to this one, to link nested calls.",
+    },
+}
+
+
+def _carried_tools() -> list[dict[str, Any]]:
+    """The default tools plus carried-state arguments, plus the carried-only tools."""
+    tools = copy.deepcopy(TOOLS)
+    for tool in tools:
+        tool["inputSchema"]["properties"].update(copy.deepcopy(CARRY_PROPERTIES))
+    tools.append(
+        _tool(
+            "define_skill",
+            "Define a skill",
+            "Define (or replace) a skill that is carried in the state. The skill's goal is a "
+            "planner goal; $* in it is replaced by the text argument when the skill runs.",
+            {
+                "name": {"type": "string", "description": "Skill name."},
+                "goal": {"type": "string", "description": "Goal the skill runs, e.g. 'echo $*'."},
+                "description": {"type": "string", "description": "Optional description."},
+                **copy.deepcopy(CARRY_PROPERTIES),
+            },
+            ["name", "goal"],
+            read_only=False,
+        )
+    )
+    tools.append(
+        _tool(
+            "call_graph",
+            "Show the call graph",
+            "Verify the carried state and return its who-called-whom call graph as edges, "
+            "a table, and Mermaid (graph LR). Does not change the state.",
+            {
+                "format": {
+                    "type": "string",
+                    "enum": ["table", "mermaid", "both", "json"],
+                    "description": "Output hint. Default both.",
+                },
+                **copy.deepcopy(CARRY_PROPERTIES),
+            },
+            read_only=True,
+            idempotent=True,
+        )
+    )
+    return tools
+
+
+CARRIED_TOOLS: list[dict[str, Any]] = _carried_tools()
+
+
 class MCPServer:
     """A minimal MCP server exposing a ``System`` as tools."""
 
-    def __init__(self, system: System) -> None:
+    def __init__(self, system: System, *, carried_state: bool = False) -> None:
         self.system = system
+        self.carried_state = carried_state
+        self.client_name: str | None = None
         self.initialized = False
         self._handlers: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
             "plan_goal": self._plan_goal,
@@ -270,6 +349,48 @@ class MCPServer:
             "isError": is_error,
         }
 
+    def _fresh_system(self) -> System:
+        """A new System with the server's connectors/add-ons and empty in-memory storage."""
+        skills = SkillLibrary()
+        for skill in self.system.skills.list():
+            skills.register(skill)
+        for skill in builtin_skills():
+            if not skills.has(skill.name):
+                skills.register(skill)
+        return System(
+            memory=Memory(),
+            skills=skills,
+            connectors=self.system.connectors,
+            addons=self.system.addons,
+            planner=self.system.planner,
+        )
+
+    def call_tool_carried(
+        self, name: str, args: dict[str, Any], rpc_id: Any = None
+    ) -> dict[str, Any]:
+        """Run a tool against the state carried in its arguments."""
+        from soa.carried import run_carried
+
+        session_system = self.system
+        fresh = self._fresh_system()
+        self.system = fresh
+        try:
+            data = run_carried(
+                self,
+                name,
+                args,
+                rpc_id=rpc_id,
+                default_caller=self.client_name or "anonymous",
+                make_system=lambda: fresh,
+            )
+        finally:
+            self.system = session_system
+        return {
+            "content": [{"type": "text", "text": json.dumps(data, indent=2)}],
+            "structuredContent": data,
+            "isError": data.get("ok") is False,
+        }
+
     # --------------------------------------------------------------- protocol
 
     def handle(self, message: Any) -> dict[str, Any] | None:
@@ -294,15 +415,20 @@ class MCPServer:
                 self.initialized = True
             return None
         try:
-            result = self._dispatch(method, params)
+            result = self._dispatch(method, params, msg_id)
         except _RPCError as exc:
             return _error(msg_id, exc.code, exc.message)
         except Exception as exc:  # noqa: BLE001
             return _error(msg_id, INTERNAL_ERROR, f"{type(exc).__name__}: {exc}")
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}
 
-    def _dispatch(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+    def _dispatch(
+        self, method: str, params: dict[str, Any], msg_id: Any = None
+    ) -> dict[str, Any]:
         if method == "initialize":
+            client = params.get("clientInfo")
+            if isinstance(client, dict) and isinstance(client.get("name"), str):
+                self.client_name = client["name"][:128] or None
             requested = params.get("protocolVersion")
             version = (
                 requested
@@ -322,14 +448,19 @@ class MCPServer:
         if method == "ping":
             return {}
         if method == "tools/list":
-            return {"tools": TOOLS}
+            return {"tools": CARRIED_TOOLS if self.carried_state else TOOLS}
         if method == "tools/call":
             name = params.get("name")
-            if not isinstance(name, str) or name not in self._handlers:
+            known = set(self._handlers)
+            if self.carried_state:
+                known |= {"define_skill", "call_graph"}
+            if not isinstance(name, str) or name not in known:
                 raise _RPCError(INVALID_PARAMS, f"unknown tool: {name}")
             arguments = params.get("arguments") or {}
             if not isinstance(arguments, dict):
                 raise _RPCError(INVALID_PARAMS, "arguments must be an object")
+            if self.carried_state:
+                return self.call_tool_carried(name, arguments, msg_id)
             return self.call_tool(name, arguments)
         raise _RPCError(METHOD_NOT_FOUND, f"method not found: {method}")
 
@@ -368,7 +499,7 @@ def _tool_error(text: str) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": True}
 
 
-def serve(system: System) -> int:
+def serve(system: System, *, carried_state: bool = False) -> int:
     """Serve ``system`` over stdio.
 
     stdout carries only protocol messages, so anything else that prints
@@ -378,6 +509,6 @@ def serve(system: System) -> int:
     saved = sys.stdout
     sys.stdout = sys.stderr
     try:
-        return MCPServer(system).serve(stdin, stdout)
+        return MCPServer(system, carried_state=carried_state).serve(stdin, stdout)
     finally:
         sys.stdout = saved

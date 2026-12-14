@@ -176,3 +176,97 @@ The module must expose an `Addon` class, a `create_addon()` factory, or an `addo
 ## License
 
 MIT. Copyright (c) 2026 Joshua Almeida.
+
+## Carried-state mode and the call graph (this copy)
+
+This is a separate copy of [system-on-an-agent-plugin](https://github.com/fitzyracing1/system-on-an-agent-plugin) that adds an opt-in **stateless** mode, in the style of [agent-call-system](https://github.com/fitzyracing1/agent-call-system), plus a **who-called-whom call graph**. The default mode is unchanged: `soa mcp` still keeps one system for the session, and the seven original tools and their schemas are the same.
+
+### Stateless, carried-state mode
+
+Start the server with the flag after `mcp`:
+
+```bash
+soa mcp --carried-state
+```
+
+In this mode the server keeps nothing between tool calls. Each call can carry the whole memory, working-memory and skills state in a `state` argument, and the result comes back with `next_state` (and a `next_call` template). Pass that `next_state` as `state` in the next call, even to a different server process. Leave `state` out, or send `null`, to boot an empty system.
+
+```json
+{"name": "memory_remember", "arguments": {"fact": "sky is blue", "caller": "planner-bot", "callee": "memory-bot", "call_id": "c1", "state": null}}
+```
+
+Every tool accepts these extra arguments in carried mode:
+
+| Argument | Meaning |
+| --- | --- |
+| `state` | The `next_state` from the previous call, or `null` to boot. |
+| `caller` | The agent making the call. Defaults to the MCP client's `clientInfo.name`, or `anonymous`. |
+| `callee` | Who the call is aimed at. Defaults to `tool:<name>`, or `skill:<name>` for `run_skill`. |
+| `call_id` | Unique id for the call, used for replay. Defaults to the JSON-RPC request id. |
+| `parent_call_id` | The `call_id` of the call that led to this one, which links nested calls. |
+
+Two tools exist only in carried mode:
+
+- `define_skill` (`name`, `goal`, optional `description`) defines a skill that travels inside the state. The goal is a planner goal, and `$*` is replaced by the skill's `text` argument. Run it with `run_skill` or with `run <name>` in a goal.
+- `call_graph` (`format`: `table`, `mermaid`, `both` or `json`) verifies the state and returns its call graph. It does not change the state.
+
+The carried state is sealed with the sha256 digest from agent-call-system (vendored in `src/soa/vendor/agent_call_digest.py`, from c7ce1b8). The digest covers memory, skills, the call graph and the replay log. If a state was edited, the call fails with `error_code: "tampered_state"` and returns no state. A state that is sealed correctly but malformed fails with `bad_state`.
+
+Retries work like agent-call-system:
+
+- If you retry the latest call with the state it produced and the same arguments, you get the saved answer back (`replayed: true`) and nothing runs again.
+- If you resend the original input state, the call runs again. It is deterministic, so it returns the same `next_state`.
+- Reusing a `call_id` with different arguments gives `call_id_reused`. Re-sending an old `call_id` against a newer state gives `stale_replay`, so an old call can't roll the system back.
+
+Limits: the file connector still reads and writes the server's `--file-root` on disk, so files are not carried. In carried mode `--memory-file` is ignored, because memory travels in the state. Skills defined by Python add-ons are server configuration and are loaded on every call, but they are not stored in the state.
+
+### Who-called-whom call graph
+
+Each carried call adds an edge `caller -> callee`. When `parent_call_id` names an earlier call, a nested edge links that call's callee to this call's caller. When `run_goal` runs a skill, a nested edge links `tool:run_goal` to `skill:<name>`. Each edge records `count`, `ok`, `error`, `first_seq` and `last_seq`. The state also keeps the last 1024 call records.
+
+Print the graph from a saved state (a state file, a tool result containing `next_state`, or `-` for stdin):
+
+```bash
+soa call-graph state.json                    # table plus Mermaid
+soa call-graph state.json --format mermaid   # graph LR only
+soa call-graph state.json --format json
+```
+
+Sample output after six calls from three agents:
+
+```
+caller             callee              kind    count  ok  error  first_seq  last_seq
+-----------------  ------------------  ------  -----  --  -----  ---------  --------
+planner-bot        memory-bot          call    1      1   0      1          1
+planner-bot        tool:define_skill   call    1      1   0      2          2
+review-bot         skill:nope          call    1      0   1      6          6
+review-bot         tool:run_goal       call    1      1   0      5          5
+tool:define_skill  writer-bot          nested  1      1   0      3          3
+tool:run_goal      skill:echo          nested  1      1   0      5          5
+writer-bot         skill:greet         call    1      1   0      3          3
+writer-bot         tool:memory_recall  call    1      1   0      4          4
+```
+
+```mermaid
+graph LR
+  n0["planner-bot"]
+  n1["memory-bot"]
+  n2["tool:define_skill"]
+  n3["review-bot"]
+  n4["skill:nope"]
+  n5["tool:run_goal"]
+  n6["writer-bot"]
+  n7["skill:echo"]
+  n8["skill:greet"]
+  n9["tool:memory_recall"]
+  n0 -->|"1 call"| n1
+  n0 -->|"1 call"| n2
+  n3 -->|"1 call, 1 error"| n4
+  n3 -->|"1 call"| n5
+  n2 -.->|"1 call"| n6
+  n5 -.->|"1 call"| n7
+  n6 -->|"1 call"| n8
+  n6 -->|"1 call"| n9
+```
+
+Solid arrows are direct calls and dotted arrows are nested links. The graph only sees calls that go through this server in carried mode and say who made them. It does not see calls between agents elsewhere.
